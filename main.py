@@ -2,16 +2,15 @@ import os
 import asyncio
 import logging
 from datetime import datetime
-from typing import Optional
 import httpx
-from pytrends.request import TrendReq
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 import pytz
 
 # Config
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-CHANNEL_ID = os.getenv("CHANNEL_ID")  # @username or -100xxx
+CHANNEL_ID = os.getenv("CHANNEL_ID")
+SERPAPI_KEY = os.getenv("SERPAPI_KEY")
 TIMEZONE = os.getenv("TIMEZONE", "Europe/Belgrade")
 SEND_HOUR = int(os.getenv("SEND_HOUR", "8"))
 SEND_MINUTE = int(os.getenv("SEND_MINUTE", "0"))
@@ -60,105 +59,95 @@ def is_excluded(text: str) -> bool:
     return any(kw in text_lower for kw in EXCLUDE_KEYWORDS)
 
 
-def get_trending_searches() -> list[dict]:
-    """Fetch trending searches from Google Trends US."""
-    try:
-        pytrends = TrendReq(hl='en-US', tz=360)
-        
-        # Get real-time trending searches
-        trending_df = pytrends.trending_searches(pn='united_states')
-        
-        results = []
-        for idx, row in trending_df.iterrows():
-            query = row[0]
-            if is_excluded(query):
-                continue
-            
-            results.append({
-                "query": query,
-                "is_ai": is_ai_related(query),
-                "rank": idx + 1
-            })
-        
-        return results
-    except Exception as e:
-        logger.error(f"Error fetching trending searches: {e}")
+async def fetch_trending_now() -> list[dict]:
+    """Fetch trending searches from SerpAPI Google Trends Trending Now."""
+    if not SERPAPI_KEY:
+        logger.error("Missing SERPAPI_KEY")
         return []
-
-
-def get_realtime_trends() -> list[dict]:
-    """Fetch real-time trending topics with more details."""
+    
+    url = "https://serpapi.com/search.json"
+    params = {
+        "engine": "google_trends_trending_now",
+        "frequency": "realtime",
+        "geo": "US",
+        "api_key": SERPAPI_KEY
+    }
+    
     try:
-        pytrends = TrendReq(hl='en-US', tz=360)
-        
-        # Get trending topics by category
-        # Category 5 = Computers & Electronics (closest to AI/Tech)
-        results = []
-        
-        try:
-            realtime = pytrends.realtime_trending_searches(pn='US')
+        async with httpx.AsyncClient() as client:
+            response = await client.get(url, params=params, timeout=30)
+            data = response.json()
             
-            for idx, row in realtime.iterrows():
-                title = row.get('title', row.get('entityNames', ['Unknown'])[0] if 'entityNames' in row else 'Unknown')
-                if isinstance(title, list):
-                    title = title[0] if title else 'Unknown'
-                
-                if is_excluded(str(title)):
+            if "error" in data:
+                logger.error(f"SerpAPI error: {data['error']}")
+                return []
+            
+            results = []
+            trending_searches = data.get("realtime_searches", [])
+            
+            for item in trending_searches:
+                query = item.get("query", "")
+                if not query or is_excluded(query):
                     continue
                 
-                # Extract available data
-                result = {
-                    "query": str(title),
-                    "is_ai": is_ai_related(str(title)),
-                    "articles": row.get('articles', []),
-                }
+                # Extract articles for context
+                articles = item.get("articles", [])
+                article_titles = [a.get("title", "") for a in articles[:2]]
                 
-                # Try to get traffic/growth info
-                if 'formattedTraffic' in row:
-                    result["traffic"] = row['formattedTraffic']
-                
-                results.append(result)
-                
-        except Exception as e:
-            logger.warning(f"Realtime trends failed, using basic trending: {e}")
-            return get_trending_searches()
-        
-        return results
-        
+                results.append({
+                    "query": query,
+                    "is_ai": is_ai_related(query) or any(is_ai_related(t) for t in article_titles),
+                    "traffic": item.get("search_volume", ""),
+                    "articles": articles,
+                    "time_ago": item.get("time_ago", "")
+                })
+            
+            return results
+            
     except Exception as e:
-        logger.error(f"Error fetching realtime trends: {e}")
+        logger.error(f"Error fetching trends: {e}")
         return []
 
 
-def get_interest_over_time(keywords: list[str]) -> dict:
-    """Get interest over time for specific keywords to detect spikes."""
+async def fetch_daily_trends() -> list[dict]:
+    """Fetch daily trending searches as backup."""
+    if not SERPAPI_KEY:
+        return []
+    
+    url = "https://serpapi.com/search.json"
+    params = {
+        "engine": "google_trends_trending_now",
+        "frequency": "daily",
+        "geo": "US",
+        "api_key": SERPAPI_KEY
+    }
+    
     try:
-        pytrends = TrendReq(hl='en-US', tz=360)
-        
-        # Process in batches of 5 (API limit)
-        all_results = {}
-        for i in range(0, len(keywords), 5):
-            batch = keywords[i:i+5]
-            pytrends.build_payload(batch, timeframe='now 7-d', geo='US')
+        async with httpx.AsyncClient() as client:
+            response = await client.get(url, params=params, timeout=30)
+            data = response.json()
             
-            interest = pytrends.interest_over_time()
-            if not interest.empty:
-                for kw in batch:
-                    if kw in interest.columns:
-                        values = interest[kw].values
-                        if len(values) >= 2:
-                            recent = values[-1]
-                            previous = values[-2] if values[-2] > 0 else 1
-                            growth = ((recent - previous) / previous) * 100
-                            all_results[kw] = {
-                                "current": int(recent),
-                                "growth": round(growth, 1)
-                            }
-        
-        return all_results
+            results = []
+            daily_searches = data.get("daily_searches", [])
+            
+            for day in daily_searches:
+                for item in day.get("searches", []):
+                    query = item.get("query", "")
+                    if not query or is_excluded(query):
+                        continue
+                    
+                    results.append({
+                        "query": query,
+                        "is_ai": is_ai_related(query),
+                        "traffic": item.get("search_volume", ""),
+                        "articles": item.get("articles", [])
+                    })
+            
+            return results
+            
     except Exception as e:
-        logger.error(f"Error getting interest over time: {e}")
-        return {}
+        logger.error(f"Error fetching daily trends: {e}")
+        return []
 
 
 def format_message(trends: list[dict]) -> str:
@@ -168,8 +157,8 @@ def format_message(trends: list[dict]) -> str:
     
     message_parts = [
         f"🔥 <b>AI & Tech Trends Digest</b>",
-        f"📅 {date_str} | 🇺🇸 United States\n",
-        "━━━━━━━━━━━━━━━━━━━━━\n"
+        f"\n📅 {date_str} | 🇺🇸 United States\n",
+        "\n━━━━━━━━━━━━━━━━━━━━━\n"
     ]
     
     # Separate AI and general trends
@@ -178,35 +167,28 @@ def format_message(trends: list[dict]) -> str:
     
     # AI Trends (90%)
     if ai_trends:
-        message_parts.append("<b>🤖 AI & TECH TRENDS</b>\n")
-        for i, trend in enumerate(ai_trends[:18], 1):  # 90% = ~18 of 20
+        message_parts.append("\n<b>🤖 AI & TECH TRENDS</b>\n\n")
+        for i, trend in enumerate(ai_trends[:18], 1):
             query = trend["query"]
             traffic = trend.get("traffic", "")
-            growth = trend.get("growth", "")
             
-            # Format growth indicator
-            growth_str = ""
-            if growth:
-                if isinstance(growth, (int, float)) and growth > 0:
-                    growth_str = f" 📈 +{growth}%"
-                elif traffic:
-                    growth_str = f" 📊 {traffic}"
-            elif traffic:
-                growth_str = f" 📊 {traffic}"
+            traffic_str = f" 📊 {traffic}" if traffic else ""
             
             # Google search link
             search_url = f"https://www.google.com/search?q={query.replace(' ', '+')}"
             trends_url = f"https://trends.google.com/trends/explore?q={query.replace(' ', '%20')}&geo=US"
             
             message_parts.append(
-                f"{i}. <b>{query}</b>{growth_str}\n"
-                f"   🔗 <a href='{trends_url}'>Trends</a> | <a href='{search_url}'>Search</a>\n"
+                f"{i}. <b>{query}</b>{traffic_str}\n"
+                f"   🔗 <a href='{trends_url}'>Trends</a> | <a href='{search_url}'>Search</a>\n\n"
             )
+    else:
+        message_parts.append("\n<i>No AI trends detected today</i>\n")
     
     # General Trends (10%)
     if general_trends:
-        message_parts.append("\n<b>🌍 GENERAL TRENDS</b>\n")
-        for i, trend in enumerate(general_trends[:2], 1):  # 10% = ~2 of 20
+        message_parts.append("\n<b>🌍 GENERAL TRENDS</b>\n\n")
+        for i, trend in enumerate(general_trends[:2], 1):
             query = trend["query"]
             traffic = trend.get("traffic", "")
             
@@ -217,11 +199,11 @@ def format_message(trends: list[dict]) -> str:
             
             message_parts.append(
                 f"{i}. <b>{query}</b>{traffic_str}\n"
-                f"   🔗 <a href='{trends_url}'>Trends</a> | <a href='{search_url}'>Search</a>\n"
+                f"   🔗 <a href='{trends_url}'>Trends</a> | <a href='{search_url}'>Search</a>\n\n"
             )
     
-    message_parts.append("\n━━━━━━━━━━━━━━━━━━━━━")
-    message_parts.append("\n<i>Data: Google Trends US</i>")
+    message_parts.append("━━━━━━━━━━━━━━━━━━━━━")
+    message_parts.append("\n<i>Data: Google Trends US via SerpAPI</i>")
     
     return "".join(message_parts)
 
@@ -261,25 +243,19 @@ async def daily_digest():
     """Main function to fetch trends and send digest."""
     logger.info("Starting daily digest...")
     
-    # Fetch trends
-    trends = get_realtime_trends()
+    # Fetch realtime trends
+    trends = await fetch_trending_now()
     
     if not trends:
-        logger.warning("No trends fetched, trying basic method...")
-        trends = get_trending_searches()
+        logger.warning("No realtime trends, trying daily...")
+        trends = await fetch_daily_trends()
     
     if not trends:
         logger.error("Failed to fetch any trends")
         await send_telegram_message("⚠️ Failed to fetch trends today. Will retry tomorrow.")
         return
     
-    # Try to get growth data for AI keywords found in trends
-    ai_queries = [t["query"] for t in trends if t.get("is_ai")][:10]
-    if ai_queries:
-        growth_data = get_interest_over_time(ai_queries)
-        for trend in trends:
-            if trend["query"] in growth_data:
-                trend["growth"] = growth_data[trend["query"]].get("growth", 0)
+    logger.info(f"Fetched {len(trends)} trends")
     
     # Format and send
     message = format_message(trends)
@@ -294,7 +270,8 @@ async def test_send():
         "✅ <b>AI Trends Bot Connected!</b>\n\n"
         f"🕐 Daily digest will be sent at {SEND_HOUR}:{SEND_MINUTE:02d} ({TIMEZONE})\n"
         "🇺🇸 Tracking: Google Trends US\n"
-        "🤖 Focus: AI & Tech trends (90%) + General (10%)\n\n"
+        "🤖 Focus: AI & Tech trends (90%) + General (10%)\n"
+        "⚡ Powered by SerpAPI\n\n"
         "<i>Use /digest command to trigger manual update</i>"
     )
     success = await send_telegram_message(test_message)
@@ -331,22 +308,18 @@ async def main():
     # Keep running
     try:
         while True:
-            await asyncio.sleep(3600)  # Sleep for 1 hour
+            await asyncio.sleep(3600)
     except (KeyboardInterrupt, SystemExit):
         scheduler.shutdown()
         logger.info("Bot stopped")
 
 
 if __name__ == "__main__":
-    # Check if running as one-time execution or scheduled
     import sys
     
     if len(sys.argv) > 1 and sys.argv[1] == "--now":
-        # Run digest immediately
         asyncio.run(daily_digest())
     elif len(sys.argv) > 1 and sys.argv[1] == "--test":
-        # Send test message only
         asyncio.run(test_send())
     else:
-        # Run scheduled bot
         asyncio.run(main())

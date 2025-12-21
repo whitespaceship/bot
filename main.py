@@ -60,16 +60,18 @@ def is_excluded(text: str) -> bool:
 
 
 async def fetch_trending_now() -> list[dict]:
-    """Fetch trending searches from SerpAPI Google Trends Trending Now."""
+    """Fetch trending searches from SerpAPI Google Trends Trending Now (new API)."""
     if not SERPAPI_KEY:
         logger.error("Missing SERPAPI_KEY")
         return []
     
     url = "https://serpapi.com/search.json"
+    
+    # New API format - no frequency parameter, use hours instead
     params = {
         "engine": "google_trends_trending_now",
-        "frequency": "realtime",
         "geo": "US",
+        "hours": "24",  # Past 24 hours
         "api_key": SERPAPI_KEY
     }
     
@@ -83,23 +85,26 @@ async def fetch_trending_now() -> list[dict]:
                 return []
             
             results = []
-            trending_searches = data.get("realtime_searches", [])
+            
+            # New API returns trending_searches array
+            trending_searches = data.get("trending_searches", [])
             
             for item in trending_searches:
                 query = item.get("query", "")
                 if not query or is_excluded(query):
                     continue
                 
-                # Extract articles for context
-                articles = item.get("articles", [])
-                article_titles = [a.get("title", "") for a in articles[:2]]
+                # Check trend_breakdown for additional context
+                trend_breakdown = item.get("trend_breakdown", [])
+                is_ai = is_ai_related(query) or any(is_ai_related(t) for t in trend_breakdown)
                 
                 results.append({
                     "query": query,
-                    "is_ai": is_ai_related(query) or any(is_ai_related(t) for t in article_titles),
-                    "traffic": item.get("search_volume", ""),
-                    "articles": articles,
-                    "time_ago": item.get("time_ago", "")
+                    "is_ai": is_ai,
+                    "search_volume": item.get("search_volume", ""),
+                    "increase_percentage": item.get("increase_percentage", ""),
+                    "trend_breakdown": trend_breakdown,
+                    "categories": item.get("categories", [])
                 })
             
             return results
@@ -109,16 +114,19 @@ async def fetch_trending_now() -> list[dict]:
         return []
 
 
-async def fetch_daily_trends() -> list[dict]:
-    """Fetch daily trending searches as backup."""
+async def fetch_tech_trends() -> list[dict]:
+    """Fetch tech/science category trends specifically."""
     if not SERPAPI_KEY:
         return []
     
     url = "https://serpapi.com/search.json"
+    
+    # Category 5 = Sci/Tech
     params = {
         "engine": "google_trends_trending_now",
-        "frequency": "daily",
         "geo": "US",
+        "hours": "24",
+        "category_id": "5",  # Sci/Tech category
         "api_key": SERPAPI_KEY
     }
     
@@ -127,26 +135,30 @@ async def fetch_daily_trends() -> list[dict]:
             response = await client.get(url, params=params, timeout=30)
             data = response.json()
             
-            results = []
-            daily_searches = data.get("daily_searches", [])
+            if "error" in data:
+                logger.warning(f"Tech trends error: {data['error']}")
+                return []
             
-            for day in daily_searches:
-                for item in day.get("searches", []):
-                    query = item.get("query", "")
-                    if not query or is_excluded(query):
-                        continue
-                    
-                    results.append({
-                        "query": query,
-                        "is_ai": is_ai_related(query),
-                        "traffic": item.get("search_volume", ""),
-                        "articles": item.get("articles", [])
-                    })
+            results = []
+            trending_searches = data.get("trending_searches", [])
+            
+            for item in trending_searches:
+                query = item.get("query", "")
+                if not query or is_excluded(query):
+                    continue
+                
+                results.append({
+                    "query": query,
+                    "is_ai": True,  # Mark all tech trends as AI-related
+                    "search_volume": item.get("search_volume", ""),
+                    "increase_percentage": item.get("increase_percentage", ""),
+                    "trend_breakdown": item.get("trend_breakdown", [])
+                })
             
             return results
             
     except Exception as e:
-        logger.error(f"Error fetching daily trends: {e}")
+        logger.error(f"Error fetching tech trends: {e}")
         return []
 
 
@@ -165,40 +177,65 @@ def format_message(trends: list[dict]) -> str:
     ai_trends = [t for t in trends if t.get("is_ai", False)]
     general_trends = [t for t in trends if not t.get("is_ai", False)]
     
+    # Remove duplicates
+    seen = set()
+    ai_trends_unique = []
+    for t in ai_trends:
+        if t["query"] not in seen:
+            seen.add(t["query"])
+            ai_trends_unique.append(t)
+    
+    general_trends_unique = []
+    for t in general_trends:
+        if t["query"] not in seen:
+            seen.add(t["query"])
+            general_trends_unique.append(t)
+    
     # AI Trends (90%)
-    if ai_trends:
+    if ai_trends_unique:
         message_parts.append("\n<b>🤖 AI & TECH TRENDS</b>\n\n")
-        for i, trend in enumerate(ai_trends[:18], 1):
+        for i, trend in enumerate(ai_trends_unique[:18], 1):
             query = trend["query"]
-            traffic = trend.get("traffic", "")
+            volume = trend.get("search_volume", "")
+            increase = trend.get("increase_percentage", "")
             
-            traffic_str = f" 📊 {traffic}" if traffic else ""
+            # Format stats
+            stats_parts = []
+            if increase:
+                stats_parts.append(f"📈 +{increase}%")
+            if volume:
+                stats_parts.append(f"📊 {volume:,}" if isinstance(volume, int) else f"📊 {volume}")
+            stats_str = " ".join(stats_parts)
+            if stats_str:
+                stats_str = " " + stats_str
             
-            # Google search link
+            # Google links
             search_url = f"https://www.google.com/search?q={query.replace(' ', '+')}"
             trends_url = f"https://trends.google.com/trends/explore?q={query.replace(' ', '%20')}&geo=US"
             
             message_parts.append(
-                f"{i}. <b>{query}</b>{traffic_str}\n"
+                f"{i}. <b>{query}</b>{stats_str}\n"
                 f"   🔗 <a href='{trends_url}'>Trends</a> | <a href='{search_url}'>Search</a>\n\n"
             )
     else:
         message_parts.append("\n<i>No AI trends detected today</i>\n")
     
     # General Trends (10%)
-    if general_trends:
+    if general_trends_unique:
         message_parts.append("\n<b>🌍 GENERAL TRENDS</b>\n\n")
-        for i, trend in enumerate(general_trends[:2], 1):
+        for i, trend in enumerate(general_trends_unique[:2], 1):
             query = trend["query"]
-            traffic = trend.get("traffic", "")
+            volume = trend.get("search_volume", "")
             
             search_url = f"https://www.google.com/search?q={query.replace(' ', '+')}"
             trends_url = f"https://trends.google.com/trends/explore?q={query.replace(' ', '%20')}&geo=US"
             
-            traffic_str = f" 📊 {traffic}" if traffic else ""
+            volume_str = ""
+            if volume:
+                volume_str = f" 📊 {volume:,}" if isinstance(volume, int) else f" 📊 {volume}"
             
             message_parts.append(
-                f"{i}. <b>{query}</b>{traffic_str}\n"
+                f"{i}. <b>{query}</b>{volume_str}\n"
                 f"   🔗 <a href='{trends_url}'>Trends</a> | <a href='{search_url}'>Search</a>\n\n"
             )
     
@@ -243,22 +280,24 @@ async def daily_digest():
     """Main function to fetch trends and send digest."""
     logger.info("Starting daily digest...")
     
-    # Fetch realtime trends
+    # Fetch general trends
     trends = await fetch_trending_now()
+    logger.info(f"Fetched {len(trends)} general trends")
     
-    if not trends:
-        logger.warning("No realtime trends, trying daily...")
-        trends = await fetch_daily_trends()
+    # Also fetch tech-specific trends
+    tech_trends = await fetch_tech_trends()
+    logger.info(f"Fetched {len(tech_trends)} tech trends")
     
-    if not trends:
+    # Merge, prioritizing tech trends
+    all_trends = tech_trends + trends
+    
+    if not all_trends:
         logger.error("Failed to fetch any trends")
         await send_telegram_message("⚠️ Failed to fetch trends today. Will retry tomorrow.")
         return
     
-    logger.info(f"Fetched {len(trends)} trends")
-    
     # Format and send
-    message = format_message(trends)
+    message = format_message(all_trends)
     await send_telegram_message(message)
     
     logger.info("Daily digest completed")
@@ -272,7 +311,7 @@ async def test_send():
         "🇺🇸 Tracking: Google Trends US\n"
         "🤖 Focus: AI & Tech trends (90%) + General (10%)\n"
         "⚡ Powered by SerpAPI\n\n"
-        "<i>Use /digest command to trigger manual update</i>"
+        "<i>Bot is running and scheduled</i>"
     )
     success = await send_telegram_message(test_message)
     if success:
